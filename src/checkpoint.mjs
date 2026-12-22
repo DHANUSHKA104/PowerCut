@@ -1,7 +1,33 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { resolveWithinWorkspace } from './safety.mjs';
+
+/**
+ * Builds a normalized scenario tracking record for checkpoint state.
+ * @param {object} scenario
+ * @param {number} index
+ * @returns {object}
+ */
+export function createScenarioEntry(scenario, index) {
+  return {
+    index,
+    id: scenario.id,
+    title: scenario.title,
+    faultPoint: scenario.faultPoint,
+    variant: scenario.variant,
+    qty: scenario.qty ?? 1,
+    status: 'pending',
+    attempts: 0,
+    crashDetected: false,
+    invariantsBroken: [],
+    repairStatus: 'pending',
+    filesChanged: [],
+    regressionTestStatus: 'pending',
+    sonarStatus: 'pending',
+    notes: []
+  };
+}
 
 /**
  * Manages atomic, Pull-the-Plug resilient run checkpoints on disk.
@@ -70,30 +96,19 @@ export class CheckpointStore {
       targetHours: config.targetHours,
       startedAt: new Date().toISOString(),
       status: 'running',
+      faultMapSummary: null,
+      cyclesGenerated: Math.max(1, Math.ceil(config.scenarios.length / 10)),
       currentIndex: 0,
       currentStep: 'init',
       resumptions: 0,
-      scenarios: config.scenarios.map((scenario, idx) => ({
-        index: idx,
-        id: scenario.id,
-        title: scenario.title,
-        faultPoint: scenario.faultPoint,
-        variant: scenario.variant,
-        status: 'pending',
-        attempts: 0,
-        crashDetected: false,
-        invariantsBroken: [],
-        repairStatus: 'pending',
-        regressionTestStatus: 'pending',
-        sonarStatus: 'pending',
-        notes: []
-      })),
+      scenarios: config.scenarios.map((scenario, idx) => createScenarioEntry(scenario, idx)),
       totals: {
         executed: 0,
         crashesInjected: 0,
         inconsistenciesFound: 0,
         repairsAttempted: 0,
         repairsSucceeded: 0,
+        repairsVerified: 0,
         hardenedVerified: 0
       }
     };

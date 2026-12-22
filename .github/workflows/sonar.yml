@@ -1,0 +1,39 @@
+
+name: SonarQube Cloud Analysis
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sonarqube:
+    name: Test, Security Check, and SonarQube Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run unit and crash-consistency tests with LCOV coverage
+        run: npm run test:coverage
+
+      - name: Run secret and path hygiene check
+        run: npm run security:check
+
+      - name: SonarQube Cloud Scan
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.fork == false
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION || 'dhanushka104' }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY || 'DHANUSHKA104_PowerCut' }}
+            -Dsonar.qualitygate.wait=true

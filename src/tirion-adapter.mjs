@@ -1,11 +1,29 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { resolveOmegaCommand } from './omega-adapter.mjs';
-import { redactSensitive } from './safety.mjs';
+import { redactSensitive, resolveWithinWorkspace } from './safety.mjs';
 
 const execFileAsync = promisify(execFile);
+
+function hashDirFiles(dirPath) {
+  const snapshot = {};
+  if (!fs.existsSync(dirPath)) {
+    return snapshot;
+  }
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (entry.isFile()) {
+      const fullPath = path.join(dirPath, entry.name);
+      snapshot[entry.name] = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(fullPath))
+        .digest('hex');
+    }
+  }
+  return snapshot;
+}
 
 /**
  * Checks if the Tirion CLI binary is installed via PATH or standard Windows LocalAppData install.
@@ -42,26 +60,81 @@ export async function detectTirion(tirionBin = process.env.TIRION_BIN || 'tirion
 }
 
 /**
+ * Builds the exact Omega subagent CLI arguments for invoking Tirion headlessly
+ * strictly confined to sandboxDir/target-app.
+ * @param {{ tirionPath: string, sandboxDir: string, taskPrompt: string }} params
+ * @returns {string[]}
+ */
+export function buildTirionOmegaSubagentArgs({ tirionPath, sandboxDir, taskPrompt }) {
+  return [
+    'subagent',
+    'run',
+    '--command',
+    tirionPath,
+    '--arg',
+    '-C',
+    '--arg',
+    sandboxDir,
+    '--arg',
+    '--access',
+    '--arg',
+    'workspace',
+    '--arg',
+    '--prompt',
+    '--arg',
+    '-',
+    '--arg',
+    '--format',
+    '--arg',
+    'result-json',
+    '--arg',
+    '--prompt-permission-mode',
+    '--arg',
+    'allow-and-record',
+    '--arg',
+    '--timeout',
+    '--arg',
+    '100',
+    '--task',
+    taskPrompt,
+    '--cwd',
+    sandboxDir,
+    '--json'
+  ];
+}
+
+/**
  * Invokes Tirion as an Omega-orchestrated CLI subagent inside an isolated sandbox
  * to patch a detected crash-consistency defect and add a regression test.
- * Never fabricates a fix when Tirion is not installed.
+ * Never fabricates fixes or substitutes simulated output.
  * @param {object} options
- * @returns {Promise<{ status: string, output: string }>}
+ * @returns {Promise<{ status: string, filesChanged: string[], output: string }>}
  */
 export async function runTirionRepair({
+  rootDir,
   sandboxDir,
   scenario,
   violations,
-  sonarIssues = []
+  diagnosis = '',
+  sonarIssues = [],
+  runOmegaSubagent
 }) {
   const tirionBin = process.env.TIRION_BIN || 'tirion';
   const status = await detectTirion(tirionBin);
   if (!status.installed || !status.path) {
     return {
       status: 'tirion_not_installed',
+      filesChanged: [],
       output: 'Tirion CLI is not installed yet. Install Tirion to enable autonomous code repairs.'
     };
   }
+
+  if (rootDir) {
+    resolveWithinWorkspace(rootDir, path.relative(rootDir, sandboxDir));
+  }
+
+  const targetAppDir = resolveWithinWorkspace(sandboxDir, 'target-app');
+  const beforeHashes = hashDirFiles(targetAppDir);
 
   const sonarSummary =
     sonarIssues.length > 0
@@ -69,55 +142,65 @@ export async function runTirionRepair({
       : 'Ensure the fix maintains zero SonarQube bugs, vulnerabilities, or code smells.';
 
   const taskPrompt = [
-    `Fix the mid-transaction crash-consistency bug in target-app/processor.mjs for scenario "${scenario.id}" (faultPoint="${scenario.faultPoint}", variant="${scenario.variant}").`,
+    `You are inside an isolated sandbox workspace. Edit ONLY files inside ./target-app/ here.`,
+    `Fix the mid-transaction crash-consistency bug in target-app/processor.mjs (specifically executeCheckoutStepwise) for scenario "${scenario.id}" (faultPoint="${scenario.faultPoint}", variant="${scenario.variant}").`,
     `Observed SQLite invariant violations: ${violations.map((v) => `${v.code} (${v.detail})`).join('; ')}.`,
-    `Requirements: wrap multi-step updates in an atomic SQLite transaction (BEGIN IMMEDIATE / COMMIT / ROLLBACK), enforce idempotency_key deduplication, avoid leaving stale locks, and add a verification test.`,
+    diagnosis ? `Omega Crash Auditor diagnosis: ${diagnosis.slice(0, 300)}` : '',
+    `Requirements: update executeCheckoutStepwise in target-app/processor.mjs so multi-step updates run inside a single SQLite BEGIN IMMEDIATE / COMMIT / ROLLBACK transaction, enforce idempotency_key deduplication, never leave unreleased tx_locks on crash, keep await onBoundary(...) hooks working, and write a concise regression test in target-app/repair.test.mjs then run "node --test target-app/repair.test.mjs".`,
     sonarSummary
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   try {
-    const { command, args } = await resolveOmegaCommand([
-      'subagent',
-      'run',
-      '--command',
-      status.path,
-      '--arg',
-      '--prompt',
-      '--arg',
-      '-',
-      '--arg',
-      '--format',
-      '--arg',
-      'result-json',
-      '--arg',
-      '--prompt-permission-mode',
-      '--arg',
-      'allow-and-record',
-      '--arg',
-      '--writes-in=target-app',
-      '--arg',
-      '--timeout',
-      '--arg',
-      '180',
-      '--task',
-      taskPrompt,
-      '--cwd',
+    const omegaArgs = buildTirionOmegaSubagentArgs({
+      tirionPath: status.path,
       sandboxDir,
-      '--json'
-    ]);
-    const { stdout, stderr } = await execFileAsync(command, args, {
-      timeout: 300000,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024
+      taskPrompt
     });
+
+    let rawResult;
+    if (runOmegaSubagent) {
+      rawResult = await runOmegaSubagent(omegaArgs);
+    } else {
+      const { command, args } = await resolveOmegaCommand(omegaArgs);
+      rawResult = await execFileAsync(command, args, {
+        timeout: 300000,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024
+      });
+    }
+
+    const afterHashes = hashDirFiles(targetAppDir);
+    const filesChanged = Object.keys({ ...beforeHashes, ...afterHashes }).filter(
+      (name) => beforeHashes[name] !== afterHashes[name]
+    );
+
+    const combinedOutput = redactSensitive(
+      `${rawResult.stdout ?? ''}\n${rawResult.stderr ?? ''}`
+    ).trim();
+
+    if (filesChanged.length === 0) {
+      return {
+        status: 'no_changes',
+        filesChanged,
+        output: combinedOutput || 'Tirion completed without modifying files in target-app.'
+      };
+    }
+
     return {
       status: 'repaired',
-      output: redactSensitive(`${stdout}\n${stderr}`).trim()
+      filesChanged,
+      output: combinedOutput
     };
   } catch (error) {
+    const detail = [error?.stderr, error?.stdout, error?.message]
+      .filter(Boolean)
+      .join(' | ');
     return {
       status: 'repair_failed',
-      output: redactSensitive(error instanceof Error ? error.message : String(error))
+      filesChanged: [],
+      output: redactSensitive(detail || String(error))
     };
   }
 }

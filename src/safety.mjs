@@ -114,16 +114,15 @@ const RAW_SECRET_PATTERNS = [
   /sq[pu]_[0-9A-Za-z]{16,}/g
 ];
 
-const PREFIXED_SECRET_PATTERNS = [
-  /(Bearer\s+)[0-9A-Za-z\-._~+/]+=*/gi,
-  /([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\s*=\s*)([^\s"'`]+)/gi
-];
+const BEARER_PATTERN = /(Bearer[ \t]+)[0-9A-Za-z\-._~+/=]+/gi;
+const ENV_ASSIGN_PATTERN = /\b([A-Za-z0-9_]{1,64}[ \t]*=[ \t]*)([^\s"'`]+)/g;
+const SENSITIVE_KEY_RE = /(?:API_KEY|TOKEN|SECRET|PASSWORD)[ \t]*=$/i;
 
 const PII_PATTERNS = [
-  /[A-Za-z]:\\Users\\[^\\\s"']+/gi,
-  /\/Users\/[^/\s"']+/g,
-  /\/home\/[^/\s"']+/g,
-  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+  /[A-Za-z]:\\Users\\[^\\/"'\r\n]+/gi,
+  /\/Users\/[^/\r\n"']+/g,
+  /\/home\/[^/\r\n"']+/g,
+  /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
 ];
 
 /**
@@ -138,9 +137,10 @@ export function redactSensitive(input) {
     output = output.replace(pattern, '[REDACTED_SECRET]');
   }
 
-  for (const pattern of PREFIXED_SECRET_PATTERNS) {
-    output = output.replace(pattern, (_match, prefix) => `${prefix}[REDACTED]`);
-  }
+  output = output.replace(BEARER_PATTERN, (_match, prefix) => `${prefix}[REDACTED]`);
+  output = output.replace(ENV_ASSIGN_PATTERN, (match, prefix) =>
+    SENSITIVE_KEY_RE.test(prefix) ? `${prefix}[REDACTED]` : match
+  );
 
   output = output.replace(PII_PATTERNS[0], '<USER_HOME>');
   output = output.replace(PII_PATTERNS[1], '<USER_HOME>');

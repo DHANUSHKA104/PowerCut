@@ -1,9 +1,12 @@
-import { spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { openCheckoutDb, seedCheckoutDb } from '../target-app/db.mjs';
 import { auditCheckoutInvariants } from '../target-app/invariants.mjs';
-import { resolveWithinWorkspace } from './safety.mjs';
+import { redactSensitive, resolveWithinWorkspace } from './safety.mjs';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Copies target-app into an isolated per-scenario sandbox folder inside .powercut-sandbox/
@@ -18,9 +21,14 @@ export function prepareScenarioSandbox(rootDir, scenarioId) {
   const sourceTarget = resolveWithinWorkspace(rootDir, 'target-app');
   const destTarget = path.join(sandboxDir, 'target-app');
 
-  fs.rmSync(sandboxDir, { recursive: true, force: true });
+  fs.rmSync(sandboxDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   fs.mkdirSync(sandboxDir, { recursive: true });
   fs.cpSync(sourceTarget, destTarget, { recursive: true });
+
+  // Establish an independent workspace boundary so Tirion never climbs up to the parent .git root.
+  execFileSync('git', ['init', '-q'], { cwd: sandboxDir, windowsHide: true });
+  fs.writeFileSync(path.join(sandboxDir, 'tirion-settings.toml'), '# Isolated PowerCut scenario sandbox\n', 'utf8');
+
   return sandboxDir;
 }
 
@@ -160,5 +168,91 @@ export async function runChaosScenario({
     crashRun,
     retryRun,
     audit
+  };
+}
+
+/**
+ * Re-runs the mid-transaction SIGKILL chaos test and any sandbox tests inside sandboxDir
+ * AFTER Tirion edits target-app/ to prove the repair actually eliminated state corruption.
+ * @param {object} options
+ * @returns {Promise<{ verified: boolean, crashRun: object, retryRun: object | null, audit: object, testsPassed: boolean, testsRan: number, testsOutput: string }>}
+ */
+export async function verifySandboxRepair({
+  sandboxDir,
+  scenario,
+  engineMode = 'stepwise',
+  registry
+}) {
+  const workerPath = resolveWithinWorkspace(sandboxDir, 'target-app/worker.mjs');
+  const verifyDbPath = resolveWithinWorkspace(sandboxDir, 'data/checkout-verify.db');
+
+  const db = openCheckoutDb(verifyDbPath);
+  seedCheckoutDb(db);
+  db.close();
+
+  const idempotencyKey = `verify-idem-${scenario.id}`;
+  const crashRun = await runWorkerProcess({
+    workerPath,
+    dbPath: verifyDbPath,
+    mode: engineMode,
+    orderId: `verify-ord-${scenario.id}-1`,
+    idempotencyKey,
+    qty: scenario.qty ?? 1,
+    faultAfter: scenario.faultPoint,
+    registry
+  });
+
+  let retryRun = null;
+  if (scenario.variant === 'crash-and-retry') {
+    retryRun = await runWorkerProcess({
+      workerPath,
+      dbPath: verifyDbPath,
+      mode: engineMode,
+      orderId: `verify-ord-${scenario.id}-retry`,
+      idempotencyKey,
+      qty: scenario.qty ?? 1,
+      faultAfter: '',
+      registry
+    });
+  }
+
+  const auditDb = openCheckoutDb(verifyDbPath);
+  const audit = auditCheckoutInvariants(auditDb, {
+    userId: 'user-1',
+    sku: 'sku-widget',
+    idempotencyKey
+  });
+  auditDb.close();
+
+  const testFiles = fs
+    .readdirSync(resolveWithinWorkspace(sandboxDir, 'target-app'))
+    .filter((name) => name.endsWith('.test.mjs'))
+    .map((name) => path.join('target-app', name));
+
+  let testsPassed = true;
+  let testsOutput = 'No sandbox regression tests generated.';
+
+  if (testFiles.length > 0) {
+    try {
+      const { stdout, stderr } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
+        cwd: sandboxDir,
+        timeout: 30000,
+        windowsHide: true
+      });
+      testsOutput = redactSensitive(`${stdout}\n${stderr}`).trim();
+    } catch (error) {
+      testsPassed = false;
+      testsOutput = redactSensitive(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return {
+    verified: audit.consistent && testsPassed,
+    crashRun,
+    retryRun,
+    audit,
+    testsPassed,
+    testsRan: testFiles.length,
+    testsOutput
   };
 }

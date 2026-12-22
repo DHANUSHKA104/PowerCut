@@ -7,6 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { CheckpointStore } from '../src/checkpoint.mjs';
+import { advanceToNextPendingIndex, sleepAbortable } from '../src/cli.mjs';
 import { buildScenarioMatrix } from '../src/scenarios.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -78,4 +79,24 @@ test('CLI resumes from checkpoint after partial run without repeating completed 
 
     fs.rmSync(path.join(ROOT_DIR, '.powercut-sandbox'), { recursive: true, force: true });
   }
+});
+
+test('advanceToNextPendingIndex skips done scenarios and sleepAbortable exits immediately on abort', async () => {
+  const state = {
+    currentIndex: 0,
+    scenarios: [
+      { id: 's1', status: 'done' },
+      { id: 's2', status: 'done' },
+      { id: 's3', status: 'pending' }
+    ]
+  };
+  const nextIdx = advanceToNextPendingIndex(state);
+  assert.equal(nextIdx, 2);
+  assert.equal(state.currentIndex, 2);
+
+  const controller = new AbortController();
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 30);
+  await sleepAbortable(10000, controller.signal);
+  assert.ok(Date.now() - started < 1000);
 });

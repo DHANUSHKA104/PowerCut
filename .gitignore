@@ -16,3 +16,8 @@ target-app/data/*.db-*
 coverage/
 node_modules/
 *.log.tmp
+
+# PowerCut generated runtime artifacts
+reports/
+runs/
+state/

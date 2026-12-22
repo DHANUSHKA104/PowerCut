@@ -31,14 +31,15 @@ test('TrackedProcessRegistry refuses to kill untracked OS PIDs', () => {
   assert.throws(() => registry.killTrackedChild(999999), SecurityBoundaryError);
 });
 
-test('redactSensitive masks API keys, emails, and user home directories', () => {
+test('redactSensitive masks API keys, emails, and user home directories including spaces', () => {
   const sample =
-    'API_KEY=AIzaSyDummySecretValue1234567890 path=C:\\Users\\Alice\\secret email=alice@example.com';
+    'API_KEY=AIzaSyDummySecretValue1234567890 path=C:\\Users\\Alice Smith\\secret email=alice@example.com';
   const redacted = redactSensitive(sample);
   assert.equal(redacted.includes('AIzaSyDummySecretValue1234567890'), false);
   assert.equal(redacted.includes('Alice'), false);
+  assert.equal(redacted.includes('Smith'), false);
   assert.equal(redacted.includes('alice@example.com'), false);
   assert.ok(redacted.includes('[REDACTED'));
-  assert.ok(redacted.includes('<USER_HOME>'));
+  assert.ok(redacted.includes('<USER_HOME>\\secret'));
   assert.ok(redacted.includes('<REDACTED_EMAIL>'));
 });

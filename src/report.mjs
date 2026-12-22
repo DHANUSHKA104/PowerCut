@@ -17,9 +17,12 @@ export function buildMorningReportMarkdown({
   const scenarios = runState.scenarios ?? [];
   const executed = scenarios.filter((s) => s.status !== 'pending');
   const failedScenarios = scenarios.filter((s) => s.crashDetected && s.invariantsBroken.length > 0);
-  const repairedScenarios = scenarios.filter((s) => s.repairStatus === 'repaired');
+  const verifiedRepairs = scenarios.filter((s) => s.repairStatus === 'repaired_verified');
   const unfixedOrBlocked = scenarios.filter(
-    (s) => s.invariantsBroken.length > 0 && s.repairStatus !== 'repaired'
+    (s) =>
+      s.invariantsBroken.length > 0 &&
+      s.repairStatus !== 'repaired_verified' &&
+      s.repairStatus !== 'repaired'
   );
 
   const durationMs =
@@ -31,29 +34,42 @@ export function buildMorningReportMarkdown({
     '# PowerCut Morning Report',
     '',
     `> **Run ID:** \`${runState.runId}\`  `,
-    `> **Mode:** \`${runState.mode}\` | **Status:** \`${runState.status}\` | **Elapsed:** \`${durationHours}h\` | **Crash Recoveries (Pull-the-Plug Resumes):** \`${runState.resumptions ?? 0}\``,
+    `> **Mode:** \`${runState.mode}\` | **Status:** \`${runState.status}\` | **Elapsed:** \`${durationHours}h\` | **Pull-the-Plug Resumes:** \`${runState.resumptions ?? 0}\``,
     '',
     '## Executive Summary',
     '',
     `- **Scenarios executed:** ${executed.length} / ${scenarios.length}`,
     `- **Mid-transaction crashes injected (tracked child SIGKILL):** ${runState.totals?.crashesInjected ?? 0}`,
     `- **Real state-corruption incidents detected:** ${failedScenarios.length}`,
-    `- **Autonomous Tirion repairs completed:** ${repairedScenarios.length}`,
+    `- **Tirion repairs verified with post-patch SIGKILL + tests:** ${verifiedRepairs.length}`,
     `- **Open / unverified issues needing attention:** ${unfixedOrBlocked.length}`,
     '',
     '## Tooling & Gate Verification (Real Status)',
     '',
     '| Component | Status | Detail |',
     '| :--- | :--- | :--- |',
-    `| **Omega Framework** | ${omegaConfig.connected ? 'CONNECTED' : 'ECHO / LOCAL'} | Vendor: \`${omegaConfig.vendor}\`, Model: \`${omegaConfig.model}\` |`,
-    `| **Tirion Coding Agent** | ${tirionInfo.installed ? 'INSTALLED' : 'NOT INSTALLED'} | ${tirionInfo.installed ? 'Ready via Omega subagent' : 'Install Tirion to run code repairs'} |`,
+    `| **Omega Framework** | ${omegaConfig.connected ? 'CONNECTED' : 'ECHO / LOCAL'} | Vendor: \`${omegaConfig.vendor}\`, Model: \`${omegaConfig.model}\` (${omegaConfig.source ?? 'probe'}) |`,
+    `| **Tirion Coding Agent** | ${tirionInfo.installed ? 'INSTALLED' : 'NOT INSTALLED'} | ${tirionInfo.installed ? 'Invoked via Omega subagent (`-C sandbox`, `--access workspace`)' : 'Install Tirion to run code repairs'} |`,
     `| **SonarQube Quality Gate** | ${sonarStatus.qualityGate} | ${redactSensitive(sonarStatus.detail)} |`,
-    '',
+    ''
+  ];
+
+  if (sonarStatus.measures && Object.keys(sonarStatus.measures).length > 0) {
+    const m = sonarStatus.measures;
+    lines.push(
+      '## SonarQube Main-Branch Metrics',
+      '',
+      `- Bugs: \`${m.bugs ?? 'n/a'}\` | Vulnerabilities: \`${m.vulnerabilities ?? 'n/a'}\` | Security Hotspots: \`${m.security_hotspots ?? 'n/a'}\` | Code Smells: \`${m.code_smells ?? 'n/a'}\` | Coverage: \`${m.coverage ?? 'n/a'}%\``,
+      ''
+    );
+  }
+
+  lines.push(
     '## Scenario Breakdown',
     '',
-    '| Scenario | Fault Boundary | Invariants Broken | Repair Status |',
+    '| Scenario | Fault Boundary | Invariants Broken | Repair & Verify Status |',
     '| :--- | :--- | :--- | :--- |'
-  ];
+  );
 
   for (const s of executed.slice(0, 40)) {
     const broken =
@@ -64,19 +80,19 @@ export function buildMorningReportMarkdown({
   }
 
   if (executed.length > 40) {
-    lines.push(`| ... | ... | *(${executed.length - 40} additional executed scenarios omitted for brevity; see \`state/checkpoint.json\`)* | ... |`);
+    lines.push(`| ... | ... | *(${executed.length - 40} additional executed scenarios omitted; see \`state/checkpoint.json\`)* | ... |`);
   }
 
   lines.push('', '## Honest Errors & Action Items', '');
 
   if (unfixedOrBlocked.length === 0 && sonarStatus.qualityGate === 'OK') {
-    lines.push('- All detected crash-consistency flaws were repaired and SonarQube Quality Gate passed.');
+    lines.push('- All detected crash-consistency flaws were repaired, re-verified under SIGKILL, and SonarQube Quality Gate passed.');
   } else {
     if (!tirionInfo.installed) {
-      lines.push('- **Tirion not installed yet:** Faults were caught with real SQLite evidence, but autonomous code repair requires Tirion to be installed and connected.');
+      lines.push('- **Tirion not installed:** Faults were caught with real SQLite evidence, but autonomous code repair requires Tirion to be installed.');
     }
     if (!sonarStatus.configured) {
-      lines.push('- **SonarQube not configured yet:** Set `SONAR_PROJECT_KEY` and `SONAR_TOKEN` in `.env` for live Quality Gate verification.');
+      lines.push('- **SonarQube not configured:** Set `SONAR_PROJECT_KEY` and `SONAR_TOKEN` in `.env` for live Quality Gate verification.');
     }
     for (const s of unfixedOrBlocked.slice(0, 10)) {
       const codes = s.invariantsBroken.map((v) => v.code).join(', ');

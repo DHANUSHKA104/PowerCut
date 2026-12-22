@@ -1,13 +1,13 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runChaosScenario } from './chaos-runner.mjs';
-import { CheckpointStore } from './checkpoint.mjs';
+import { WORKFLOW_BOUNDARIES } from '../target-app/processor.mjs';
+import { runChaosScenario, verifySandboxRepair } from './chaos-runner.mjs';
+import { CheckpointStore, createScenarioEntry } from './checkpoint.mjs';
 import { NightShiftLogger } from './logger.mjs';
 import { getOmegaModelConfig, runOmegaAgentTurn, validateOmegaSpec } from './omega-adapter.mjs';
 import { buildMorningReportMarkdown, writeMorningReport } from './report.mjs';
 import { loadLocalEnv, TrackedProcessRegistry } from './safety.mjs';
-import { buildScenarioMatrix } from './scenarios.mjs';
+import { buildScenarioCycle, buildScenarioMatrix } from './scenarios.mjs';
 import { fetchSonarStatus } from './sonar-adapter.mjs';
 import { detectTirion, runTirionRepair } from './tirion-adapter.mjs';
 
@@ -32,8 +32,41 @@ function parseCliArgs(argv) {
   return { command, flags };
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Sleeps up to ms milliseconds while aborting promptly if the abort signal fires.
+ * @param {number} ms
+ * @param {AbortSignal} signal
+ */
+export function sleepAbortable(ms, signal) {
+  if (ms <= 0 || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Advances checkpoint index past any scenarios already marked done so restarts
+ * never repeat completed work.
+ * @param {object} state
+ * @returns {number}
+ */
+export function advanceToNextPendingIndex(state) {
+  let idx = Math.max(0, state.currentIndex ?? 0);
+  while (idx < state.scenarios.length && state.scenarios[idx].status === 'done') {
+    idx += 1;
+  }
+  state.currentIndex = idx;
+  return idx;
 }
 
 async function runDoctor() {
@@ -62,18 +95,16 @@ async function runDoctor() {
 async function executeRun(flags) {
   const mode = String(flags.mode || process.env.POWERCUT_MODE || 'audit');
   const resume = Boolean(flags.resume);
-  const targetHours = Number.parseFloat(
-    String(flags.hours ?? process.env.POWERCUT_TARGET_HOURS ?? '0')
-  );
-  const cycleDelayMs = Number.parseInt(
-    String(flags['delay-ms'] ?? process.env.POWERCUT_CYCLE_DELAY_MS ?? '0'),
-    10
+  const cycleDelayMs = Math.max(
+    0,
+    Number.parseInt(String(flags['delay-ms'] ?? process.env.POWERCUT_CYCLE_DELAY_MS ?? '0'), 10)
   );
   const maxScenarios = flags.limit ? Number.parseInt(String(flags.limit), 10) : Infinity;
 
   const logger = new NightShiftLogger(ROOT_DIR);
   const store = new CheckpointStore(ROOT_DIR);
   const registry = new TrackedProcessRegistry();
+  const shutdownController = new AbortController();
 
   let shuttingDown = false;
   const handleShutdown = (signal) => {
@@ -81,7 +112,11 @@ async function executeRun(flags) {
       return;
     }
     shuttingDown = true;
-    logger.log('system', `process interrupted (${signal}); saving exact state and cleaning tracked workers`);
+    shutdownController.abort();
+    logger.log(
+      'system',
+      `process interrupted (${signal}); saving exact state and cleaning tracked workers`
+    );
     registry.killAllTracked();
     process.exitCode = 130;
   };
@@ -93,49 +128,92 @@ async function executeRun(flags) {
     state = store.load();
     state.resumptions = (state.resumptions ?? 0) + 1;
     state.status = 'running';
+    advanceToNextPendingIndex(state);
     store.save(state);
     logger.log(
       'system',
       `resumed from checkpoint at scenario ${state.currentIndex + 1} of ${state.scenarios.length} (step=${state.currentStep})`
     );
   } else {
-    const cycles = targetHours > 0 ? Math.max(2, Math.ceil(targetHours * 12)) : 1;
-    const scenarios = buildScenarioMatrix({ cycles });
-    state = store.createRun({ mode, targetHours, scenarios });
+    const initialHours = Number.parseFloat(
+      String(flags.hours ?? process.env.POWERCUT_TARGET_HOURS ?? '0')
+    );
+    const initialCycles = initialHours > 0 ? 6 : 1;
+    const scenarios = buildScenarioMatrix({ cycles: initialCycles });
+    state = store.createRun({ mode, targetHours: initialHours, scenarios });
     logger.log(
       'system',
-      `started new night-shift runId=${state.runId} mode=${mode} scenarios=${state.scenarios.length}`
+      `started new night-shift runId=${state.runId} mode=${mode} targetHours=${initialHours} scenarios=${state.scenarios.length}`
     );
   }
 
-  const [sonarStatus, tirionInfo, omegaConfig] = await Promise.all([
+  const targetHours =
+    flags.hours !== undefined
+      ? Number.parseFloat(String(flags.hours))
+      : Number(state.targetHours ?? 0);
+
+  const [initialSonar, tirionInfo, omegaConfig] = await Promise.all([
     fetchSonarStatus(),
     detectTirion(),
     getOmegaModelConfig()
   ]);
-  logger.log('sonarqube', `startup check: ${sonarStatus.detail}`);
+  let latestSonar = initialSonar;
+  logger.log('sonarqube', `startup check: ${latestSonar.detail}`);
+
+  if (mode === 'full' && !state.faultMapSummary) {
+    state.currentStep = 'omega_fault_map';
+    store.save(state);
+    const mapTurn = await runOmegaAgentTurn({
+      specPath: path.join(ROOT_DIR, 'agents', 'fault-mapper.agent.json'),
+      input: `Map crash injection priority for workflow boundaries: ${WORKFLOW_BOUNDARIES.join(' -> ')}`,
+      modelConfig: omegaConfig
+    });
+    state.faultMapSummary = mapTurn.output.slice(0, 400);
+    store.save(state);
+    logger.log('omega-mapper', `fault map status=${mapTurn.status} model=${mapTurn.model}`);
+  }
 
   const deadlineMs =
     targetHours > 0 ? new Date(state.startedAt).getTime() + targetHours * 3600 * 1000 : null;
 
   let processedThisBoot = 0;
 
-  while (state.currentIndex < state.scenarios.length && !shuttingDown) {
+  while (!shuttingDown) {
     if (processedThisBoot >= maxScenarios) {
-      logger.log('system', `paused after limit=${maxScenarios} scenario(s); checkpoint saved at index ${state.currentIndex}`);
+      logger.log(
+        'system',
+        `paused after limit=${maxScenarios} scenario(s); checkpoint saved at index ${state.currentIndex}`
+      );
       break;
     }
+
     if (deadlineMs && Date.now() >= deadlineMs) {
       logger.log('system', `target duration reached (${targetHours}h); wrapping up night shift`);
       break;
     }
 
-    const scenario = state.scenarios[state.currentIndex];
-    if (scenario.status === 'done') {
-      state.currentIndex += 1;
-      continue;
+    advanceToNextPendingIndex(state);
+
+    if (state.currentIndex >= state.scenarios.length) {
+      if (deadlineMs && Date.now() < deadlineMs) {
+        const nextCycle = (state.cyclesGenerated ?? 1) + 1;
+        const added = buildScenarioCycle(nextCycle);
+        const startIdx = state.scenarios.length;
+        for (let i = 0; i < added.length; i += 1) {
+          state.scenarios.push(createScenarioEntry(added[i], startIdx + i));
+        }
+        state.cyclesGenerated = nextCycle;
+        store.save(state);
+        logger.log(
+          'system',
+          `appended cycle ${nextCycle} (+${added.length} scenarios) to sustain ${targetHours}h shift`
+        );
+      } else {
+        break;
+      }
     }
 
+    const scenario = state.scenarios[state.currentIndex];
     scenario.status = 'in_progress';
     scenario.attempts += 1;
     state.currentStep = 'chaos_inject';
@@ -169,26 +247,73 @@ async function executeRun(flags) {
         store.save(state);
         const omegaTurn = await runOmegaAgentTurn({
           specPath: path.join(ROOT_DIR, 'agents', 'crash-auditor.agent.json'),
-          input: `Analyze crash scenario ${scenario.id} with violations: ${JSON.stringify(chaosResult.audit.violations)}`
+          input: `Analyze crash scenario ${scenario.id} (faultPoint=${scenario.faultPoint}, variant=${scenario.variant}) with SQLite violations: ${JSON.stringify(chaosResult.audit.violations)}`,
+          modelConfig: omegaConfig
         });
-        logger.log('omega', `${scenario.id} | auditor status=${omegaTurn.status}`);
+        logger.log('omega-auditor', `${scenario.id} | status=${omegaTurn.status} model=${omegaTurn.model}`);
 
         state.currentStep = 'tirion_repair';
         state.totals.repairsAttempted += 1;
         store.save(state);
 
         const repair = await runTirionRepair({
+          rootDir: ROOT_DIR,
           sandboxDir: chaosResult.sandboxDir,
           scenario,
           violations: chaosResult.audit.violations,
-          sonarIssues: sonarStatus.issues
+          diagnosis: omegaTurn.output.slice(0, 600),
+          sonarIssues: latestSonar.issues
         });
-        scenario.repairStatus = repair.status;
+        scenario.filesChanged = repair.filesChanged;
         scenario.notes.push(repair.output.slice(0, 240));
+
         if (repair.status === 'repaired') {
           state.totals.repairsSucceeded += 1;
+          state.currentStep = 'post_repair_verify';
+          store.save(state);
+
+          const verification = await verifySandboxRepair({
+            sandboxDir: chaosResult.sandboxDir,
+            scenario,
+            engineMode,
+            registry
+          });
+          scenario.regressionTestStatus = verification.testsPassed ? 'passed' : 'failed';
+          if (verification.verified) {
+            scenario.repairStatus = 'repaired_verified';
+            state.totals.repairsVerified = (state.totals.repairsVerified ?? 0) + 1;
+            logger.log(
+              'verifier',
+              `${scenario.id} | post-repair SIGKILL + tests verified (${repair.filesChanged.join(', ')})`
+            );
+          } else {
+            scenario.repairStatus = 'repair_unverified';
+            logger.log(
+              'verifier',
+              `${scenario.id} | post-repair check failed: remaining=${verification.audit.violations.map((v) => v.code).join(',') || 'none'} testsPassed=${verification.testsPassed}`
+            );
+          }
+        } else {
+          scenario.repairStatus = repair.status;
         }
-        logger.log('tirion', `${scenario.id} | repair=${repair.status}`);
+        logger.log('tirion', `${scenario.id} | status=${scenario.repairStatus}`);
+
+        if ((state.totals.executed % 5 === 0 || latestSonar.issues.length > 0) && !shuttingDown) {
+          state.currentStep = 'sonar_verify';
+          store.save(state);
+          latestSonar = await fetchSonarStatus();
+          scenario.sonarStatus = latestSonar.qualityGate;
+          if (latestSonar.configured) {
+            const sonarTurn = await runOmegaAgentTurn({
+              specPath: path.join(ROOT_DIR, 'agents', 'sonar-verifier.agent.json'),
+              input: `Evaluate SonarQube status=${latestSonar.qualityGate} detail="${latestSonar.detail}" issues=${JSON.stringify(latestSonar.issues.slice(0, 5))}`,
+              modelConfig: omegaConfig
+            });
+            logger.log('sonar-verifier', `${scenario.id} | gate=${latestSonar.qualityGate} omega=${sonarTurn.status}`);
+          } else {
+            logger.log('sonarqube', `${scenario.id} | ${latestSonar.detail}`);
+          }
+        }
       } else {
         scenario.repairStatus = 'audit_only_skipped';
       }
@@ -204,20 +329,21 @@ async function executeRun(flags) {
     store.save(state);
     processedThisBoot += 1;
 
-    if (cycleDelayMs > 0 && state.currentIndex < state.scenarios.length && !shuttingDown) {
-      await sleep(cycleDelayMs);
+    if (cycleDelayMs > 0 && !shuttingDown && processedThisBoot < maxScenarios) {
+      const remainingMs = deadlineMs ? Math.max(0, deadlineMs - Date.now()) : cycleDelayMs;
+      const waitMs = Math.min(cycleDelayMs, remainingMs);
+      if (waitMs > 0) {
+        await sleepAbortable(waitMs, shutdownController.signal);
+      }
     }
   }
 
-  if (state.currentIndex >= state.scenarios.length || (deadlineMs && Date.now() >= deadlineMs)) {
-    state.status = 'completed';
-    store.save(state);
-  } else {
-    state.status = 'paused';
-    store.save(state);
-  }
+  const finishedByDeadline = Boolean(deadlineMs && Date.now() >= deadlineMs);
+  const finishedFiniteList = !deadlineMs && state.currentIndex >= state.scenarios.length;
+  state.status = !shuttingDown && (finishedByDeadline || finishedFiniteList) ? 'completed' : 'paused';
+  store.save(state);
 
-  const latestSonar = await fetchSonarStatus();
+  latestSonar = await fetchSonarStatus();
   const reportMd = buildMorningReportMarkdown({
     runState: state,
     sonarStatus: latestSonar,
@@ -251,16 +377,21 @@ async function generateReportOnly() {
   console.log(`Updated report: ${reportPath}`);
 }
 
-loadLocalEnv(ROOT_DIR);
-const { command, flags } = parseCliArgs(process.argv.slice(2));
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (command === 'doctor') {
-  await runDoctor();
-} else if (command === 'run') {
-  await executeRun(flags);
-} else if (command === 'report') {
-  await generateReportOnly();
-} else {
-  console.error(`Unknown command: ${command}. Expected doctor | run | report.`);
-  process.exitCode = 2;
+if (isEntrypoint) {
+  loadLocalEnv(ROOT_DIR);
+  const { command, flags } = parseCliArgs(process.argv.slice(2));
+
+  if (command === 'doctor') {
+    await runDoctor();
+  } else if (command === 'run') {
+    await executeRun(flags);
+  } else if (command === 'report') {
+    await generateReportOnly();
+  } else {
+    console.error(`Unknown command: ${command}. Expected doctor | run | report.`);
+    process.exitCode = 2;
+  }
 }

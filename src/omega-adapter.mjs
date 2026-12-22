@@ -273,11 +273,14 @@ export async function runOmegaAgentTurn({
       output: redactSensitive(`${stdout}\n${stderr}`).trim()
     };
   } catch (error) {
+    const detail = [error?.stderr, error?.stdout, error?.message]
+      .filter(Boolean)
+      .join(' | ');
     return {
       status: 'error',
       vendor: cfg.vendor,
       model: cfg.model,
-      output: redactSensitive(error instanceof Error ? error.message : String(error))
+      output: redactSensitive(detail || String(error))
     };
   }
 }
