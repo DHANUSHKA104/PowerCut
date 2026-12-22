@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { CheckpointStore } from '../src/checkpoint.mjs';
 import { advanceToNextPendingIndex, sleepAbortable } from '../src/cli.mjs';
-import { buildScenarioMatrix } from '../src/scenarios.mjs';
+import { buildScenarioCycle, buildScenarioMatrix } from '../src/scenarios.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -77,7 +77,12 @@ test('CLI resumes from checkpoint after partial run without repeating completed 
     if (backupReport !== null) fs.writeFileSync(reportPath, backupReport, 'utf8');
     else fs.rmSync(reportPath, { force: true });
 
-    fs.rmSync(path.join(ROOT_DIR, '.powercut-sandbox'), { recursive: true, force: true });
+    for (const scenario of buildScenarioCycle(1)) {
+      fs.rmSync(path.join(ROOT_DIR, '.powercut-sandbox', scenario.id), {
+        recursive: true,
+        force: true
+      });
+    }
   }
 });
 
