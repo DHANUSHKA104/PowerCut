@@ -121,9 +121,94 @@ const SENSITIVE_KEY_RE = /(?:API_KEY|TOKEN|SECRET|PASSWORD)[ \t]*=$/i;
 const PII_PATTERNS = [
   /[A-Za-z]:\\Users\\[^\\/"'\r\n]+/gi,
   /\/Users\/[^/\r\n"']+/g,
-  /\/home\/[^/\r\n"']+/g,
-  /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
+  /\/home\/[^/\r\n"']+/g
 ];
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function isEmailLocalChar(ch) {
+  const code = ch.codePointAt(0);
+  return (
+    isAsciiLetter(code) ||
+    isAsciiDigit(code) ||
+    ch === '.' ||
+    ch === '_' ||
+    ch === '%' ||
+    ch === '+' ||
+    ch === '-'
+  );
+}
+
+function isEmailDomainChar(ch) {
+  const code = ch.codePointAt(0);
+  return isAsciiLetter(code) || isAsciiDigit(code) || ch === '.' || ch === '-';
+}
+
+function isValidEmailDomain(domain) {
+  if (!domain || domain.startsWith('.') || domain.endsWith('.')) {
+    return false;
+  }
+  const lastDot = domain.lastIndexOf('.');
+  if (lastDot <= 0) {
+    return false;
+  }
+  const tld = domain.slice(lastDot + 1);
+  if (tld.length < 2) {
+    return false;
+  }
+  for (const ch of tld) {
+    if (!isAsciiLetter(ch.codePointAt(0))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Redacts email addresses in linear O(n) time without backtracking regular expressions.
+ * @param {string} text
+ * @returns {string}
+ */
+function redactEmails(text) {
+  let result = '';
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const atIndex = text.indexOf('@', cursor);
+    if (atIndex === -1) {
+      result += text.slice(cursor);
+      break;
+    }
+
+    let left = atIndex;
+    while (left > cursor && isEmailLocalChar(text[left - 1])) {
+      left -= 1;
+    }
+
+    let right = atIndex + 1;
+    while (right < text.length && isEmailDomainChar(text[right])) {
+      right += 1;
+    }
+
+    const localPart = text.slice(left, atIndex);
+    const domainPart = text.slice(atIndex + 1, right);
+    if (localPart.length > 0 && isValidEmailDomain(domainPart)) {
+      result += `${text.slice(cursor, left)}<REDACTED_EMAIL>`;
+      cursor = right;
+    } else {
+      result += text.slice(cursor, atIndex + 1);
+      cursor = atIndex + 1;
+    }
+  }
+
+  return result;
+}
 
 /**
  * Scrubs API keys, tokens, emails, and local user home paths from logs and reports.
@@ -145,7 +230,7 @@ export function redactSensitive(input) {
   output = output.replace(PII_PATTERNS[0], '<USER_HOME>');
   output = output.replace(PII_PATTERNS[1], '<USER_HOME>');
   output = output.replace(PII_PATTERNS[2], '<USER_HOME>');
-  output = output.replace(PII_PATTERNS[3], '<REDACTED_EMAIL>');
+  output = redactEmails(output);
 
   return output;
 }

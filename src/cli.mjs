@@ -13,7 +13,7 @@ import { detectTirion, runTirionRepair } from './tirion-adapter.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const [command = 'doctor', ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 1) {
@@ -69,12 +69,18 @@ export function advanceToNextPendingIndex(state) {
   return idx;
 }
 
-async function runDoctor() {
+export async function runDoctor(deps = {}) {
+  const rootDir = deps.rootDir ?? ROOT_DIR;
+  const validateSpec = deps.validateSpec ?? validateOmegaSpec;
+  const getModelConfig = deps.getModelConfig ?? getOmegaModelConfig;
+  const detectTirionFn = deps.detectTirionFn ?? detectTirion;
+  const fetchSonar = deps.fetchSonar ?? fetchSonarStatus;
+
   const [omegaValid, omegaConfig, tirionInfo, sonarStatus] = await Promise.all([
-    validateOmegaSpec(path.join(ROOT_DIR, 'omega.agent.json')),
-    getOmegaModelConfig(),
-    detectTirion(),
-    fetchSonarStatus()
+    validateSpec(path.join(rootDir, 'omega.agent.json')),
+    getModelConfig(),
+    detectTirionFn(),
+    fetchSonar()
   ]);
 
   const summary = {
@@ -90,9 +96,20 @@ async function runDoctor() {
   };
 
   console.log(JSON.stringify(summary, null, 2));
+  return summary;
 }
 
-async function executeRun(flags) {
+export async function executeRun(flags, deps = {}) {
+  const rootDir = deps.rootDir ?? ROOT_DIR;
+  const runChaos = deps.runChaos ?? runChaosScenario;
+  const verifyRepair = deps.verifyRepair ?? verifySandboxRepair;
+  const runOmegaTurn = deps.runOmegaTurn ?? runOmegaAgentTurn;
+  const runTirion = deps.runTirion ?? runTirionRepair;
+  const fetchSonar = deps.fetchSonar ?? fetchSonarStatus;
+  const detectTirionFn = deps.detectTirionFn ?? detectTirion;
+  const getModelConfig = deps.getModelConfig ?? getOmegaModelConfig;
+  const registerSignals = deps.registerSignals ?? true;
+
   const mode = String(flags.mode || process.env.POWERCUT_MODE || 'audit');
   const resume = Boolean(flags.resume);
   const cycleDelayMs = Math.max(
@@ -101,8 +118,8 @@ async function executeRun(flags) {
   );
   const maxScenarios = flags.limit ? Number.parseInt(String(flags.limit), 10) : Infinity;
 
-  const logger = new NightShiftLogger(ROOT_DIR);
-  const store = new CheckpointStore(ROOT_DIR);
+  const logger = new NightShiftLogger(rootDir);
+  const store = new CheckpointStore(rootDir);
   const registry = new TrackedProcessRegistry();
   const shutdownController = new AbortController();
 
@@ -120,8 +137,10 @@ async function executeRun(flags) {
     registry.killAllTracked();
     process.exitCode = 130;
   };
-  process.on('SIGINT', () => handleShutdown('SIGINT'));
-  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  if (registerSignals) {
+    process.on('SIGINT', () => handleShutdown('SIGINT'));
+    process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  }
 
   let state;
   if (resume && store.exists()) {
@@ -153,9 +172,9 @@ async function executeRun(flags) {
       : Number(state.targetHours ?? 0);
 
   const [initialSonar, tirionInfo, omegaConfig] = await Promise.all([
-    fetchSonarStatus(),
-    detectTirion(),
-    getOmegaModelConfig()
+    fetchSonar(),
+    detectTirionFn(),
+    getModelConfig()
   ]);
   let latestSonar = initialSonar;
   logger.log('sonarqube', `startup check: ${latestSonar.detail}`);
@@ -163,8 +182,8 @@ async function executeRun(flags) {
   if (mode === 'full' && !state.faultMapSummary) {
     state.currentStep = 'omega_fault_map';
     store.save(state);
-    const mapTurn = await runOmegaAgentTurn({
-      specPath: path.join(ROOT_DIR, 'agents', 'fault-mapper.agent.json'),
+    const mapTurn = await runOmegaTurn({
+      specPath: path.join(rootDir, 'agents', 'fault-mapper.agent.json'),
       input: `Map crash injection priority for workflow boundaries: ${WORKFLOW_BOUNDARIES.join(' -> ')}`,
       modelConfig: omegaConfig
     });
@@ -220,8 +239,8 @@ async function executeRun(flags) {
     store.save(state);
 
     const engineMode = flags.engine === 'atomic' ? 'atomic' : 'stepwise';
-    const chaosResult = await runChaosScenario({
-      rootDir: ROOT_DIR,
+    const chaosResult = await runChaos({
+      rootDir,
       scenario,
       engineMode,
       registry
@@ -245,8 +264,8 @@ async function executeRun(flags) {
       if (mode === 'full') {
         state.currentStep = 'omega_analyze';
         store.save(state);
-        const omegaTurn = await runOmegaAgentTurn({
-          specPath: path.join(ROOT_DIR, 'agents', 'crash-auditor.agent.json'),
+        const omegaTurn = await runOmegaTurn({
+          specPath: path.join(rootDir, 'agents', 'crash-auditor.agent.json'),
           input: `Analyze crash scenario ${scenario.id} (faultPoint=${scenario.faultPoint}, variant=${scenario.variant}) with SQLite violations: ${JSON.stringify(chaosResult.audit.violations)}`,
           modelConfig: omegaConfig
         });
@@ -256,8 +275,8 @@ async function executeRun(flags) {
         state.totals.repairsAttempted += 1;
         store.save(state);
 
-        const repair = await runTirionRepair({
-          rootDir: ROOT_DIR,
+        const repair = await runTirion({
+          rootDir,
           sandboxDir: chaosResult.sandboxDir,
           scenario,
           violations: chaosResult.audit.violations,
@@ -272,7 +291,7 @@ async function executeRun(flags) {
           state.currentStep = 'post_repair_verify';
           store.save(state);
 
-          const verification = await verifySandboxRepair({
+          const verification = await verifyRepair({
             sandboxDir: chaosResult.sandboxDir,
             scenario,
             engineMode,
@@ -301,11 +320,11 @@ async function executeRun(flags) {
         if ((state.totals.executed % 5 === 0 || latestSonar.issues.length > 0) && !shuttingDown) {
           state.currentStep = 'sonar_verify';
           store.save(state);
-          latestSonar = await fetchSonarStatus();
+          latestSonar = await fetchSonar();
           scenario.sonarStatus = latestSonar.qualityGate;
           if (latestSonar.configured) {
-            const sonarTurn = await runOmegaAgentTurn({
-              specPath: path.join(ROOT_DIR, 'agents', 'sonar-verifier.agent.json'),
+            const sonarTurn = await runOmegaTurn({
+              specPath: path.join(rootDir, 'agents', 'sonar-verifier.agent.json'),
               input: `Evaluate SonarQube status=${latestSonar.qualityGate} detail="${latestSonar.detail}" issues=${JSON.stringify(latestSonar.issues.slice(0, 5))}`,
               modelConfig: omegaConfig
             });
@@ -343,28 +362,34 @@ async function executeRun(flags) {
   state.status = !shuttingDown && (finishedByDeadline || finishedFiniteList) ? 'completed' : 'paused';
   store.save(state);
 
-  latestSonar = await fetchSonarStatus();
+  latestSonar = await fetchSonar();
   const reportMd = buildMorningReportMarkdown({
     runState: state,
     sonarStatus: latestSonar,
     tirionInfo,
     omegaConfig
   });
-  const reportPath = writeMorningReport(ROOT_DIR, reportMd);
+  const reportPath = writeMorningReport(rootDir, reportMd);
   logger.log('report', `morning report generated (${path.basename(reportPath)})`);
+  return { state, reportPath };
 }
 
-async function generateReportOnly() {
-  const store = new CheckpointStore(ROOT_DIR);
+export async function generateReportOnly(deps = {}) {
+  const rootDir = deps.rootDir ?? ROOT_DIR;
+  const fetchSonar = deps.fetchSonar ?? fetchSonarStatus;
+  const detectTirionFn = deps.detectTirionFn ?? detectTirion;
+  const getModelConfig = deps.getModelConfig ?? getOmegaModelConfig;
+
+  const store = new CheckpointStore(rootDir);
   if (!store.exists()) {
     console.error('No checkpoint found at state/checkpoint.json. Run a shift first.');
     process.exitCode = 1;
-    return;
+    return null;
   }
   const [sonarStatus, tirionInfo, omegaConfig] = await Promise.all([
-    fetchSonarStatus(),
-    detectTirion(),
-    getOmegaModelConfig()
+    fetchSonar(),
+    detectTirionFn(),
+    getModelConfig()
   ]);
   const runState = store.load();
   const markdown = buildMorningReportMarkdown({
@@ -373,8 +398,9 @@ async function generateReportOnly() {
     tirionInfo,
     omegaConfig
   });
-  const reportPath = writeMorningReport(ROOT_DIR, markdown);
+  const reportPath = writeMorningReport(rootDir, markdown);
   console.log(`Updated report: ${reportPath}`);
+  return reportPath;
 }
 
 const isEntrypoint =

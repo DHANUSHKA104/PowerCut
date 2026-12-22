@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -7,6 +7,25 @@ import { auditCheckoutInvariants } from '../target-app/invariants.mjs';
 import { redactSensitive, resolveWithinWorkspace } from './safety.mjs';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Creates a minimal, valid .git boundary inside sandboxDir directly via fs
+ * so Tirion treats the sandbox as an independent repository without spawning git via PATH.
+ * @param {string} sandboxDir
+ */
+function initMinimalGitBoundary(sandboxDir) {
+  const gitDir = path.join(sandboxDir, '.git');
+  fs.mkdirSync(path.join(gitDir, 'objects', 'info'), { recursive: true });
+  fs.mkdirSync(path.join(gitDir, 'objects', 'pack'), { recursive: true });
+  fs.mkdirSync(path.join(gitDir, 'refs', 'heads'), { recursive: true });
+  fs.mkdirSync(path.join(gitDir, 'refs', 'tags'), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+  fs.writeFileSync(
+    path.join(gitDir, 'config'),
+    '[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n',
+    'utf8'
+  );
+}
 
 /**
  * Copies target-app into an isolated per-scenario sandbox folder inside .powercut-sandbox/
@@ -26,7 +45,7 @@ export function prepareScenarioSandbox(rootDir, scenarioId) {
   fs.cpSync(sourceTarget, destTarget, { recursive: true });
 
   // Establish an independent workspace boundary so Tirion never climbs up to the parent .git root.
-  execFileSync('git', ['init', '-q'], { cwd: sandboxDir, windowsHide: true });
+  initMinimalGitBoundary(sandboxDir);
   fs.writeFileSync(path.join(sandboxDir, 'tirion-settings.toml'), '# Isolated PowerCut scenario sandbox\n', 'utf8');
 
   return sandboxDir;
@@ -227,15 +246,18 @@ export async function verifySandboxRepair({
   const testFiles = fs
     .readdirSync(resolveWithinWorkspace(sandboxDir, 'target-app'))
     .filter((name) => name.endsWith('.test.mjs'))
-    .map((name) => path.join('target-app', name));
+    .map((name) => `target-app/${name}`);
 
   let testsPassed = true;
   let testsOutput = 'No sandbox regression tests generated.';
 
   if (testFiles.length > 0) {
     try {
+      const childEnv = { ...process.env };
+      delete childEnv.NODE_TEST_CONTEXT;
       const { stdout, stderr } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
         cwd: sandboxDir,
+        env: childEnv,
         timeout: 30000,
         windowsHide: true
       });

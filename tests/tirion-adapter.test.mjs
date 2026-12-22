@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,12 @@ test('prepareScenarioSandbox isolates Tirion with its own git root and settings 
     assert.equal(fs.existsSync(path.join(sandboxDir, '.git')), true);
     assert.equal(fs.existsSync(path.join(sandboxDir, 'tirion-settings.toml')), true);
     assert.equal(fs.existsSync(path.join(sandboxDir, 'target-app', 'processor.mjs')), true);
+    const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: sandboxDir,
+      encoding: 'utf8',
+      windowsHide: true
+    }).trim();
+    assert.equal(path.resolve(topLevel), path.resolve(sandboxDir));
   } finally {
     fs.rmSync(sandboxDir, { recursive: true, force: true });
   }
@@ -101,6 +108,21 @@ test('runTirionRepair detects no_changes vs repaired based on real file modifica
     });
     assert.equal(changedResult.status, 'repaired');
     assert.deepEqual(changedResult.filesChanged, ['processor.mjs']);
+
+    const errResult = await runTirionRepair({
+      sandboxDir: tmpSandbox,
+      scenario: { id: 's1', faultPoint: 'debit_wallet', variant: 'crash-only' },
+      violations: [{ code: 'WALLET_ORDER_MISMATCH', detail: 'mismatch' }],
+      detectTirionFn: mockDetect,
+      runOmegaSubagent: async () => {
+        const err = new Error('subagent failed');
+        err.stderr = 'fatal error for alice@example.com';
+        throw err;
+      }
+    });
+    assert.equal(errResult.status, 'repair_failed');
+    assert.equal(errResult.output.includes('alice@example.com'), false);
+    assert.ok(errResult.output.includes('<REDACTED_EMAIL>'));
   } finally {
     fs.rmSync(tmpSandbox, { recursive: true, force: true });
   }
