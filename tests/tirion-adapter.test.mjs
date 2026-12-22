@@ -69,10 +69,21 @@ test('runTirionRepair detects no_changes vs repaired based on real file modifica
   fs.writeFileSync(procPath, 'export const v = 1;\n', 'utf8');
 
   try {
+    const missingResult = await runTirionRepair({
+      sandboxDir: tmpSandbox,
+      scenario: { id: 's1', faultPoint: 'debit_wallet', variant: 'crash-only' },
+      violations: [{ code: 'WALLET_ORDER_MISMATCH', detail: 'mismatch' }],
+      detectTirionFn: async () => ({ installed: false, path: null })
+    });
+    assert.equal(missingResult.status, 'tirion_not_installed');
+
+    const mockDetect = async () => ({ installed: true, path: '/mock/tirion' });
+
     const noChangeResult = await runTirionRepair({
       sandboxDir: tmpSandbox,
       scenario: { id: 's1', faultPoint: 'debit_wallet', variant: 'crash-only' },
       violations: [{ code: 'WALLET_ORDER_MISMATCH', detail: 'mismatch' }],
+      detectTirionFn: mockDetect,
       runOmegaSubagent: async () => ({ stdout: '{"ok":true}', stderr: '' })
     });
     assert.equal(noChangeResult.status, 'no_changes');
@@ -82,6 +93,7 @@ test('runTirionRepair detects no_changes vs repaired based on real file modifica
       sandboxDir: tmpSandbox,
       scenario: { id: 's1', faultPoint: 'debit_wallet', variant: 'crash-only' },
       violations: [{ code: 'WALLET_ORDER_MISMATCH', detail: 'mismatch' }],
+      detectTirionFn: mockDetect,
       runOmegaSubagent: async () => {
         fs.writeFileSync(procPath, 'export const v = 2;\n', 'utf8');
         return { stdout: '{"ok":true}', stderr: '' };

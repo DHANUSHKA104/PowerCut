@@ -117,10 +117,17 @@ export async function runTirionRepair({
   violations,
   diagnosis = '',
   sonarIssues = [],
-  runOmegaSubagent
+  runOmegaSubagent,
+  detectTirionFn = detectTirion
 }) {
+  if (rootDir) {
+    resolveWithinWorkspace(rootDir, path.relative(rootDir, sandboxDir));
+  }
+
+  const targetAppDir = resolveWithinWorkspace(sandboxDir, 'target-app');
+
   const tirionBin = process.env.TIRION_BIN || 'tirion';
-  const status = await detectTirion(tirionBin);
+  const status = await detectTirionFn(tirionBin);
   if (!status.installed || !status.path) {
     return {
       status: 'tirion_not_installed',
@@ -129,11 +136,6 @@ export async function runTirionRepair({
     };
   }
 
-  if (rootDir) {
-    resolveWithinWorkspace(rootDir, path.relative(rootDir, sandboxDir));
-  }
-
-  const targetAppDir = resolveWithinWorkspace(sandboxDir, 'target-app');
   const beforeHashes = hashDirFiles(targetAppDir);
 
   const sonarSummary =
