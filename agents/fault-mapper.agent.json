@@ -1,0 +1,17 @@
+{
+  "id": "powercut-fault-mapper",
+  "name": "PowerCut Fault Mapper",
+  "instructions": "Inspect multi-step transactional workflows in target-app/processor.mjs and map every state-changing boundary where a process crash could leave partial or inconsistent state.",
+  "model": "echo",
+  "description": "Maps injectable mid-transaction fault boundaries for PowerCut scenarios.",
+  "tools": [],
+  "skills": [],
+  "guardrails": [
+    {
+      "id": "no-secrets",
+      "description": "Never output API keys, tokens, or local user home paths.",
+      "severity": "block",
+      "builtin": "secrets"
+    }
+  ]
+}

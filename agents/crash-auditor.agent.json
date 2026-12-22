@@ -1,0 +1,17 @@
+{
+  "id": "powercut-crash-auditor",
+  "name": "PowerCut Crash Auditor",
+  "instructions": "Evaluate SQLite invariant violations produced after a mid-transaction SIGKILL and optional retry, identify root causes (non-atomic writes, missing idempotency key, unreleased lock), and formulate minimal repair instructions for Tirion.",
+  "model": "echo",
+  "description": "Diagnoses mid-transaction SQLite state corruption and guides Tirion fixes.",
+  "tools": [],
+  "skills": [],
+  "guardrails": [
+    {
+      "id": "no-secrets",
+      "description": "Never output API keys, tokens, or local user home paths.",
+      "severity": "block",
+      "builtin": "secrets"
+    }
+  ]
+}

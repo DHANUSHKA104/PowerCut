@@ -1,0 +1,21 @@
+{
+  "name": "powercut",
+  "version": "1.0.0",
+  "description": "Autonomous mid-transaction crash-consistency testing and repair crew powered by Omega, Tirion, and SonarQube.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "doctor": "node src/cli.mjs doctor",
+    "test": "node --test tests/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage tests/*.test.mjs",
+    "omega:validate": "omega validate --spec omega.agent.json --json",
+    "security:check": "node scripts/security-check.mjs",
+    "night-shift:audit": "node src/cli.mjs run --mode audit",
+    "night-shift:full": "node src/cli.mjs run --mode full",
+    "night-shift:resume": "node src/cli.mjs run --resume",
+    "report": "node src/cli.mjs report"
+  }
+}

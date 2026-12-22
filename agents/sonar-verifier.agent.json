@@ -1,0 +1,17 @@
+{
+  "id": "powercut-sonar-verifier",
+  "name": "PowerCut SonarQube Verifier",
+  "instructions": "Review SonarQube Quality Gate conditions and open bugs, vulnerabilities, or code smells returned by the SonarQube API, then route exact actionable remediation tasks back to Tirion until the gate passes.",
+  "model": "echo",
+  "description": "Verifies SonarQube findings and quality gate status.",
+  "tools": [],
+  "skills": [],
+  "guardrails": [
+    {
+      "id": "no-secrets",
+      "description": "Never output API keys, tokens, or local user home paths.",
+      "severity": "block",
+      "builtin": "secrets"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+# Environment & secrets (never commit real keys)
+.env
+.env.*
+!.env.example
+
+# Omega runtime data (keep local)
+.omega/
+
+# Local runtime sandboxes, databases, and scratch artifacts
+.powercut-sandbox/
+state/*.db
+state/*.db-*
+state/*.tmp
+target-app/data/*.db
+target-app/data/*.db-*
+coverage/
+node_modules/
+*.log.tmp
