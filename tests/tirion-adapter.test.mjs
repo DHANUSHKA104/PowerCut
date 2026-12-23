@@ -46,6 +46,8 @@ test('buildTirionOmegaSubagentArgs confines Tirion workspace to sandboxDir', () 
   assert.ok(args.includes('--prompt-permission-mode'));
   assert.ok(args.includes('allow-and-record'));
   assert.ok(args.includes('240'));
+  assert.ok(args.includes('--timeout-ms'));
+  assert.ok(args.includes('250000'));
   assert.equal(args.some((a) => a.startsWith('--writes-in')), false);
 });
 

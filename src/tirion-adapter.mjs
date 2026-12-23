@@ -99,6 +99,8 @@ export function buildTirionOmegaSubagentArgs({ tirionPath, sandboxDir, taskPromp
     taskPrompt,
     '--cwd',
     sandboxDir,
+    '--timeout-ms',
+    '250000',
     '--json'
   ];
 }
