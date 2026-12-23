@@ -54,6 +54,95 @@ export function sleepAbortable(ms, signal) {
   });
 }
 
+const DEFAULT_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const MAX_QUOTA_COOLDOWN_MS = 90 * 60 * 1000;
+
+/**
+ * Parses an upstream retry duration (e.g. `"retryDelay": "2446s"` or `retry in 40m46.34s`)
+ * into milliseconds using linear non-backtracking lookups.
+ * @param {string} text
+ * @returns {number | null}
+ */
+export function parseQuotaRetryDelayMs(text) {
+  const raw = String(text ?? '');
+  const jsonDelay = /"retryDelay"\s*:\s*"(\d+)s"/i.exec(raw);
+  if (jsonDelay) {
+    const ms = Number.parseInt(jsonDelay[1], 10) * 1000;
+    return ms > 0 ? ms : null;
+  }
+
+  const proseMatch = /retry in\s+([0-9hms.]+)/i.exec(raw);
+  if (!proseMatch) {
+    return null;
+  }
+
+  const token = proseMatch[1];
+  const hours = /(\d+)h/i.exec(token);
+  const minutes = /(\d+)m/i.exec(token);
+  const seconds = /(\d+(?:\.\d+)?)s/i.exec(token);
+  const totalMs =
+    (hours ? Number.parseInt(hours[1], 10) * 3600 * 1000 : 0) +
+    (minutes ? Number.parseInt(minutes[1], 10) * 60 * 1000 : 0) +
+    (seconds ? Math.ceil(Number.parseFloat(seconds[1]) * 1000) : 0);
+
+  return totalMs > 0 ? totalMs : null;
+}
+
+/**
+ * Detects HTTP 429 / RESOURCE_EXHAUSTED quota errors from Omega or Tirion output.
+ * @param {string} text
+ * @returns {{ exhausted: boolean, retryAfterMs: number | null }}
+ */
+export function detectQuotaExhausted(text) {
+  const raw = String(text ?? '');
+  const lower = raw.toLowerCase();
+  const is429WithQuotaHint =
+    /\b429\b/.test(raw) &&
+    (lower.includes('quota') || lower.includes('rate') || lower.includes('exceeded'));
+  const exhausted =
+    lower.includes('resource_exhausted') ||
+    lower.includes('terminal_quota') ||
+    lower.includes('exceeded your current quota') ||
+    is429WithQuotaHint;
+
+  if (!exhausted) {
+    return { exhausted: false, retryAfterMs: null };
+  }
+
+  return {
+    exhausted: true,
+    retryAfterMs: parseQuotaRetryDelayMs(raw)
+  };
+}
+
+/**
+ * Computes bounded cooldown sleep duration for a quota circuit-breaker trip.
+ * Respects explicit retryDelay when available, otherwise uses exponential backoff,
+ * and never sleeps past deadlineMs.
+ * @param {object} options
+ * @returns {{ waitMs: number, exhaustedDeadline: boolean }}
+ */
+export function computeQuotaWaitMs({
+  retryAfterMs,
+  consecutiveHits,
+  baseCooldownMs = DEFAULT_QUOTA_COOLDOWN_MS,
+  maxCooldownMs = MAX_QUOTA_COOLDOWN_MS,
+  deadlineMs = null,
+  nowMs = Date.now()
+}) {
+  if (deadlineMs && nowMs >= deadlineMs) {
+    return { waitMs: 0, exhaustedDeadline: true };
+  }
+
+  const rawWaitMs =
+    retryAfterMs && retryAfterMs > 0
+      ? Math.min(maxCooldownMs, retryAfterMs + 5000)
+      : Math.min(maxCooldownMs, baseCooldownMs * 2 ** Math.max(0, consecutiveHits - 1));
+
+  const waitMs = deadlineMs ? Math.min(rawWaitMs, Math.max(0, deadlineMs - nowMs)) : rawWaitMs;
+  return { waitMs, exhaustedDeadline: waitMs <= 0 && Boolean(deadlineMs) };
+}
+
 /**
  * Advances checkpoint index past any scenarios already marked done so restarts
  * never repeat completed work.
@@ -109,12 +198,25 @@ export async function executeRun(flags, deps = {}) {
   const detectTirionFn = deps.detectTirionFn ?? detectTirion;
   const getModelConfig = deps.getModelConfig ?? getOmegaModelConfig;
   const registerSignals = deps.registerSignals ?? true;
+  const sleepFn = deps.sleepFn ?? sleepAbortable;
 
   const mode = String(flags.mode || process.env.POWERCUT_MODE || 'audit');
   const resume = Boolean(flags.resume);
   const cycleDelayMs = Math.max(
     0,
     Number.parseInt(String(flags['delay-ms'] ?? process.env.POWERCUT_CYCLE_DELAY_MS ?? '0'), 10)
+  );
+  const baseCooldownMs = Math.max(
+    10,
+    Number.parseInt(
+      String(
+        deps.quotaCooldownMs ??
+          flags['quota-cooldown-ms'] ??
+          process.env.POWERCUT_QUOTA_COOLDOWN_MS ??
+          String(DEFAULT_QUOTA_COOLDOWN_MS)
+      ),
+      10
+    )
   );
   const maxScenarios = flags.limit ? Number.parseInt(String(flags.limit), 10) : Infinity;
 
@@ -179,7 +281,63 @@ export async function executeRun(flags, deps = {}) {
   let latestSonar = initialSonar;
   logger.log('sonarqube', `startup check: ${latestSonar.detail}`);
 
-  if (mode === 'full' && !state.faultMapSummary) {
+  const deadlineMs =
+    targetHours > 0 ? new Date(state.startedAt).getTime() + targetHours * 3600 * 1000 : null;
+
+  let consecutiveQuotaHits = 0;
+
+  async function pauseForQuota({ source, quotaInfo, rollback = null }) {
+    consecutiveQuotaHits += 1;
+    if (rollback) {
+      const { target, killedAtBoundary, hadInconsistency, countedRepairAttempt } = rollback;
+      target.status = 'pending';
+      target.attempts = Math.max(0, (target.attempts ?? 1) - 1);
+      target.crashDetected = false;
+      target.invariantsBroken = [];
+      state.totals.executed = Math.max(0, (state.totals.executed ?? 1) - 1);
+      if (killedAtBoundary) {
+        state.totals.crashesInjected = Math.max(0, (state.totals.crashesInjected ?? 1) - 1);
+      }
+      if (hadInconsistency) {
+        state.totals.inconsistenciesFound = Math.max(
+          0,
+          (state.totals.inconsistenciesFound ?? 1) - 1
+        );
+      }
+      if (countedRepairAttempt) {
+        state.totals.repairsAttempted = Math.max(0, (state.totals.repairsAttempted ?? 1) - 1);
+      }
+    }
+    state.currentStep = 'quota_cooldown';
+    store.save(state);
+
+    const { waitMs, exhaustedDeadline } = computeQuotaWaitMs({
+      retryAfterMs: quotaInfo.retryAfterMs,
+      consecutiveHits: consecutiveQuotaHits,
+      baseCooldownMs,
+      deadlineMs
+    });
+
+    if (exhaustedDeadline || waitMs <= 0) {
+      logger.log(
+        'system',
+        `429 RESOURCE_EXHAUSTED from ${source}; target deadline reached so ending cooldown cleanly`
+      );
+      return false;
+    }
+
+    logger.log(
+      'system',
+      `429 RESOURCE_EXHAUSTED from ${source}; circuit breaker pausing ${Math.ceil(waitMs / 1000)}s (hit #${consecutiveQuotaHits})`
+    );
+    await sleepFn(waitMs, shutdownController.signal);
+    return !shuttingDown;
+  }
+
+  while (mode === 'full' && !state.faultMapSummary && !shuttingDown) {
+    if (deadlineMs && Date.now() >= deadlineMs) {
+      break;
+    }
     state.currentStep = 'omega_fault_map';
     store.save(state);
     const mapTurn = await runOmegaTurn({
@@ -187,13 +345,20 @@ export async function executeRun(flags, deps = {}) {
       input: `Map crash injection priority for workflow boundaries: ${WORKFLOW_BOUNDARIES.join(' -> ')}`,
       modelConfig: omegaConfig
     });
+    const mapQuota = detectQuotaExhausted(mapTurn.output);
+    if (mapQuota.exhausted) {
+      logger.log('omega-mapper', `fault map status=${mapTurn.status} model=${mapTurn.model}`);
+      const shouldContinue = await pauseForQuota({ source: 'omega-mapper', quotaInfo: mapQuota });
+      if (!shouldContinue) {
+        break;
+      }
+      continue;
+    }
+    consecutiveQuotaHits = 0;
     state.faultMapSummary = mapTurn.output.slice(0, 400);
     store.save(state);
     logger.log('omega-mapper', `fault map status=${mapTurn.status} model=${mapTurn.model}`);
   }
-
-  const deadlineMs =
-    targetHours > 0 ? new Date(state.startedAt).getTime() + targetHours * 3600 * 1000 : null;
 
   let processedThisBoot = 0;
 
@@ -254,6 +419,7 @@ export async function executeRun(flags, deps = {}) {
     scenario.crashDetected = chaosResult.crashRun.killedAtBoundary;
     scenario.invariantsBroken = chaosResult.audit.violations;
 
+    let pendingSonarQuota = { exhausted: false, retryAfterMs: null };
     if (!chaosResult.audit.consistent) {
       state.totals.inconsistenciesFound += 1;
       logger.log(
@@ -271,6 +437,25 @@ export async function executeRun(flags, deps = {}) {
         });
         logger.log('omega-auditor', `${scenario.id} | status=${omegaTurn.status} model=${omegaTurn.model}`);
 
+        const auditorQuota = detectQuotaExhausted(omegaTurn.output);
+        if (auditorQuota.exhausted) {
+          const shouldContinue = await pauseForQuota({
+            source: 'omega-auditor',
+            quotaInfo: auditorQuota,
+            rollback: {
+              target: scenario,
+              killedAtBoundary: chaosResult.crashRun.killedAtBoundary,
+              hadInconsistency: true,
+              countedRepairAttempt: false
+            }
+          });
+          if (!shouldContinue) {
+            break;
+          }
+          continue;
+        }
+        consecutiveQuotaHits = 0;
+
         state.currentStep = 'tirion_repair';
         state.totals.repairsAttempted += 1;
         store.save(state);
@@ -283,6 +468,30 @@ export async function executeRun(flags, deps = {}) {
           diagnosis: omegaTurn.output.slice(0, 600),
           sonarIssues: latestSonar.issues
         });
+
+        const tirionQuota =
+          repair.status === 'repair_failed'
+            ? detectQuotaExhausted(repair.output)
+            : { exhausted: false, retryAfterMs: null };
+        if (tirionQuota.exhausted) {
+          logger.log('tirion', `${scenario.id} | status=${repair.status}`);
+          const shouldContinue = await pauseForQuota({
+            source: 'tirion',
+            quotaInfo: tirionQuota,
+            rollback: {
+              target: scenario,
+              killedAtBoundary: chaosResult.crashRun.killedAtBoundary,
+              hadInconsistency: true,
+              countedRepairAttempt: true
+            }
+          });
+          if (!shouldContinue) {
+            break;
+          }
+          continue;
+        }
+        consecutiveQuotaHits = 0;
+
         scenario.filesChanged = repair.filesChanged;
         scenario.notes.push(repair.output.slice(0, 240));
 
@@ -329,6 +538,10 @@ export async function executeRun(flags, deps = {}) {
               modelConfig: omegaConfig
             });
             logger.log('sonar-verifier', `${scenario.id} | gate=${latestSonar.qualityGate} omega=${sonarTurn.status}`);
+            pendingSonarQuota = detectQuotaExhausted(sonarTurn.output);
+            if (!pendingSonarQuota.exhausted) {
+              consecutiveQuotaHits = 0;
+            }
           } else {
             logger.log('sonarqube', `${scenario.id} | ${latestSonar.detail}`);
           }
@@ -348,11 +561,22 @@ export async function executeRun(flags, deps = {}) {
     store.save(state);
     processedThisBoot += 1;
 
+    if (pendingSonarQuota.exhausted && !shuttingDown && processedThisBoot < maxScenarios) {
+      const shouldContinue = await pauseForQuota({
+        source: 'sonar-verifier',
+        quotaInfo: pendingSonarQuota
+      });
+      if (!shouldContinue) {
+        break;
+      }
+      continue;
+    }
+
     if (cycleDelayMs > 0 && !shuttingDown && processedThisBoot < maxScenarios) {
       const remainingMs = deadlineMs ? Math.max(0, deadlineMs - Date.now()) : cycleDelayMs;
       const waitMs = Math.min(cycleDelayMs, remainingMs);
       if (waitMs > 0) {
-        await sleepAbortable(waitMs, shutdownController.signal);
+        await sleepFn(waitMs, shutdownController.signal);
       }
     }
   }

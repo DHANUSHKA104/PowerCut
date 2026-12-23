@@ -4,9 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  computeQuotaWaitMs,
+  detectQuotaExhausted,
   executeRun,
   generateReportOnly,
   parseCliArgs,
+  parseQuotaRetryDelayMs,
   runDoctor
 } from '../src/cli.mjs';
 import { buildMorningReportMarkdown } from '../src/report.mjs';
@@ -250,4 +253,152 @@ test('buildMorningReportMarkdown renders SonarQube measures and truncates beyond
   assert.ok(md.includes('Coverage: `84.0%`'));
   assert.ok(md.includes('5 additional executed scenarios omitted'));
   assert.ok(md.includes('SonarQube Quality Gate passed'));
+});
+
+test('detectQuotaExhausted and computeQuotaWaitMs parse real 429 payloads and cap by deadline', () => {
+  const googlePayload =
+    'Model provider gemini-3.5-flash-lite failed: 429 {"error":{"status":"RESOURCE_EXHAUSTED","message":"Please retry in 40m46.34s."},"retryDelay":"2446s"}';
+  const detected = detectQuotaExhausted(googlePayload);
+  assert.equal(detected.exhausted, true);
+  assert.equal(detected.retryAfterMs, 2446000);
+
+  assert.equal(parseQuotaRetryDelayMs('Please retry in 1h2m3.5s'), 3723500);
+  assert.equal(detectQuotaExhausted('Google rejected request (terminal_quota)').exhausted, true);
+  assert.equal(
+    detectQuotaExhausted('stream ended before a finish_reason or [DONE]').exhausted,
+    false
+  );
+
+  const backoff1 = computeQuotaWaitMs({
+    retryAfterMs: null,
+    consecutiveHits: 1,
+    baseCooldownMs: 1000,
+    maxCooldownMs: 10000
+  });
+  assert.equal(backoff1.waitMs, 1000);
+  assert.equal(backoff1.exhaustedDeadline, false);
+
+  const backoff2 = computeQuotaWaitMs({
+    retryAfterMs: null,
+    consecutiveHits: 3,
+    baseCooldownMs: 1000,
+    maxCooldownMs: 10000
+  });
+  assert.equal(backoff2.waitMs, 4000);
+
+  const capped = computeQuotaWaitMs({
+    retryAfterMs: 60000,
+    consecutiveHits: 1,
+    deadlineMs: 10500,
+    nowMs: 10000
+  });
+  assert.equal(capped.waitMs, 500);
+  assert.equal(capped.exhaustedDeadline, false);
+
+  const expired = computeQuotaWaitMs({
+    retryAfterMs: 60000,
+    consecutiveHits: 1,
+    deadlineMs: 9000,
+    nowMs: 10000
+  });
+  assert.equal(expired.exhaustedDeadline, true);
+});
+
+test('executeRun 429 circuit breaker pauses across mapper, auditor, tirion, and sonar without wasting scenarios', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-cli-429-'));
+  fs.mkdirSync(path.join(tmpRoot, 'agents'), { recursive: true });
+  const sleeps = [];
+  let mapperAttempt = 0;
+  let auditorAttempt = 0;
+  let tirionAttempt = 0;
+  let sonarAttempt = 0;
+  let chaosCount = 0;
+
+  try {
+    const { state } = await executeRun(
+      { mode: 'full', limit: '2', 'delay-ms': '50' },
+      {
+        rootDir: tmpRoot,
+        registerSignals: false,
+        quotaCooldownMs: 25,
+        sleepFn: async (ms) => {
+          sleeps.push(ms);
+        },
+        fetchSonar: async () => ({
+          configured: true,
+          qualityGate: 'OK',
+          issues: [{ key: 'I1', rule: 'r', severity: 'MINOR', type: 'BUG', message: 'msg' }],
+          detail: 'Quality Gate: OK, open issues: 1'
+        }),
+        detectTirionFn: async () => ({ installed: true, path: '/mock/tirion' }),
+        getModelConfig: async () => ({
+          connected: true,
+          vendor: 'google',
+          model: 'gemini-3.5-flash-lite',
+          source: 'omega-doctor'
+        }),
+        runOmegaTurn: async (opts) => {
+          const spec = path.basename(opts.specPath);
+          if (spec === 'fault-mapper.agent.json') {
+            mapperAttempt += 1;
+            if (mapperAttempt === 1) {
+              return { status: 'error', vendor: 'google', model: 'gemini-3.5-flash-lite', output: '429 RESOURCE_EXHAUSTED "retryDelay": "1s"' };
+            }
+            return { status: 'ok', vendor: 'google', model: 'gemini-3.5-flash-lite', output: 'Mapped boundaries' };
+          }
+          if (spec === 'crash-auditor.agent.json') {
+            auditorAttempt += 1;
+            if (auditorAttempt === 1) {
+              return { status: 'error', vendor: 'google', model: 'gemini-3.5-flash-lite', output: '429 quota exceeded' };
+            }
+            return { status: 'ok', vendor: 'google', model: 'gemini-3.5-flash-lite', output: 'Auditor ok' };
+          }
+          sonarAttempt += 1;
+          if (sonarAttempt === 1) {
+            return { status: 'error', vendor: 'google', model: 'gemini-3.5-flash-lite', output: 'RESOURCE_EXHAUSTED' };
+          }
+          return { status: 'ok', vendor: 'google', model: 'gemini-3.5-flash-lite', output: 'Sonar ok' };
+        },
+        runChaos: async ({ scenario }) => {
+          chaosCount += 1;
+          return {
+            sandboxDir: path.join(tmpRoot, '.powercut-sandbox', scenario.id),
+            crashRun: { killedAtBoundary: true },
+            audit: { consistent: false, violations: [{ code: 'STALE_LOCK_LEFT', detail: 'lock' }] }
+          };
+        },
+        runTirion: async () => {
+          tirionAttempt += 1;
+          if (tirionAttempt === 1) {
+            return { status: 'repair_failed', filesChanged: [], output: 'provider failed: terminal_quota' };
+          }
+          return { status: 'repaired', filesChanged: ['processor.mjs'], output: 'Patched' };
+        },
+        verifyRepair: async () => ({
+          verified: true,
+          testsPassed: true,
+          audit: { consistent: true, violations: [] }
+        })
+      }
+    );
+
+    assert.equal(mapperAttempt, 2);
+    assert.equal(state.faultMapSummary, 'Mapped boundaries');
+    // Scenario 0 had 1 auditor 429 (did NOT call Tirion), 1 Tirion 429 (retried), then succeeded; scenario 1 succeeded cleanly.
+    assert.equal(auditorAttempt, 4);
+    assert.equal(tirionAttempt, 3);
+    assert.equal(chaosCount, 4);
+    assert.equal(state.totals.executed, 2);
+    assert.equal(state.totals.repairsAttempted, 2);
+    assert.equal(state.totals.repairsVerified, 2);
+    assert.equal(state.scenarios[0].status, 'done');
+    assert.equal(state.scenarios[0].repairStatus, 'repaired_verified');
+    assert.equal(state.scenarios[1].status, 'done');
+    assert.equal(state.scenarios[1].repairStatus, 'repaired_verified');
+    // 4 quota sleeps (mapper, auditor, tirion, sonar) + 0 cycleDelay sleep on scenario 0 after sonar quota cooldown (already cooled down) + 0 after limit=2.
+    assert.equal(sleeps.length, 4);
+    assert.equal(sleeps[0], 6000);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
