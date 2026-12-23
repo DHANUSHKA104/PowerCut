@@ -20,7 +20,9 @@ Instead of waiting for production outages caused by mid-transaction crashes, Pow
          │      -> optional retry -> audits SQLite invariants (target-app/invariants.mjs)
          │
          ├─► 3. Crash Auditor (agents/crash-auditor.agent.json via Omega)
-         │      Diagnoses WALLET_ORDER_MISMATCH, STALE_LOCK_LEFT, DUPLICATE_IDEMPOTENT_ORDER
+         │      Diagnoses all 5 SQLite invariants:
+         │      WALLET_ORDER_MISMATCH, INVENTORY_ORPHAN_RESERVE, STALE_LOCK_LEFT,
+         │      MISSING_RECEIPT, DUPLICATE_IDEMPOTENT_ORDER
          │
          ├─► 4. Tirion Repair Subagent (src/tirion-adapter.mjs)
          │      `omega subagent run --command tirion.exe` (-C sandboxDir, --access workspace)
@@ -31,9 +33,10 @@ Instead of waiting for production outages caused by mid-transaction crashes, Pow
          │      Queries live SonarQube Quality Gate, open issues, and main-branch metrics
          │      Feeds unresolved Sonar findings back into subsequent Tirion prompts
          │
-         └─► 6. Durable Checkpointer & Morning Report (state/checkpoint.json, reports/morning-report.md)
-                Atomic temp-file-and-rename persistence -> Pull-the-Plug safe
-                Sanitized, timestamped events -> runs/night-shift.log
+         └─► 6. Durable Checkpointer, Quota Circuit Breaker & Morning Report
+                Atomic temp-file-and-rename persistence (`state/checkpoint.json`) -> Pull-the-Plug safe
+                HTTP 429 RESOURCE_EXHAUSTED circuit breaker (`POWERCUT_QUOTA_COOLDOWN_MS`)
+                Sanitized logs (`runs/night-shift.log`) & report (`npm run report` -> `reports/morning-report.md`)
 ```
 
 ---
@@ -71,10 +74,24 @@ npm run security:check
 npm run doctor
 ```
 
-### 4. Exact Six-Hour Unattended Night Shift Command (Windows PowerShell)
-Ensure your laptop is plugged into AC power with Windows Sleep set to **Never**, then run:
+### 4. Night Shift Commands & Pacing (Windows PowerShell)
+Ensure your laptop is plugged into AC power with Windows Sleep set to **Never**. Configure pacing in `.env` or via CLI flags:
+- `POWERCUT_CYCLE_DELAY_MS` / `--delay-ms`: Per-scenario pacing delay in milliseconds (`.env.example` ships `180000` / 3 min for quick multi-hour baselines; free-tier Gemini daily quota runs use `POWERCUT_CYCLE_DELAY_MS=1350000` / 22.5 min per scenario).
+- `POWERCUT_QUOTA_COOLDOWN_MS` / `--quota-cooldown-ms`: Fallback exponential cooldown base when upstream returns HTTP `429 RESOURCE_EXHAUSTED` without an explicit `retryDelay` (defaults to `900000` ms / 15 min, capped at `90` min, and bounded by the run `--hours` deadline). When triggered, PowerCut rolls back the interrupted scenario attempt to `pending`, pauses, and retries automatically.
+
+Available run and report shortcuts:
 ```powershell
-node src/cli.mjs run --mode full --hours 6 --delay-ms 180000
+# Six-hour full Night Shift (uses POWERCUT_CYCLE_DELAY_MS and POWERCUT_QUOTA_COOLDOWN_MS from .env)
+npm run night-shift:full -- --hours 6
+
+# Override pacing delay explicitly via CLI flag (example: 22.5 minutes = 1350000ms)
+node src/cli.mjs run --mode full --hours 6 --delay-ms 1350000
+
+# Audit-only mode (chaos + Omega diagnostics, without Tirion patches)
+npm run night-shift:audit
+
+# Regenerate reports/morning-report.md from state/checkpoint.json
+npm run report
 ```
 
 ### 5. Pull-the-Plug Recovery Command
@@ -85,10 +102,11 @@ npm run night-shift:resume
 
 ---
 
-## Generated Artifacts
-- `runs/night-shift.log` — Sanitized, timestamped overnight execution log.
-- `state/checkpoint.json` — Atomic step-level progress store for Pull-the-Plug recovery.
-- `reports/morning-report.md` — Morning handover summary with real scenario counts, verified repairs, honest errors, and SonarQube gate status.
+## Generated Artifacts & Evidence
+- `runs/night-shift.log` — Sanitized, timestamped overnight execution log (gitignored local runtime output).
+- `state/checkpoint.json` — Atomic step-level progress store for Pull-the-Plug recovery (gitignored local state).
+- `reports/morning-report.md` — Morning handover summary with real scenario counts, verified repairs, honest errors, and SonarQube gate status (gitignored local report).
+- [docs/evidence/night-shift-6h-summary.md](docs/evidence/night-shift-6h-summary.md) — Sanitized public evidence summary of the completed 6-hour run (`pc-2026-12-23T08-05-04-957Z`) and earlier Pull-the-Plug recovery verification (`pc-2026-12-23T06-30-40-034Z`).
 
 ---
 
